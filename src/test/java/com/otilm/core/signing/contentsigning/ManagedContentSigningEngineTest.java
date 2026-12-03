@@ -47,6 +47,7 @@ import com.otilm.core.signing.record.SigningRecordStrategy;
 import com.otilm.core.signing.record.SigningRecordStrategyFactory;
 import com.otilm.core.signing.tsa.messages.IssuedTimestamp;
 import com.otilm.core.signing.tsa.messages.TimestampImprint;
+import com.otilm.core.util.CertificateTestUtil;
 import com.otilm.core.util.SignatureFamilyFixtures;
 import com.otilm.core.util.clocksource.TestClockSource;
 import java.math.BigInteger;
@@ -100,6 +101,8 @@ class ManagedContentSigningEngineTest {
     private static final String DOCUMENT_IDENTIFIER = "document-1";
 
     private static final Instant PLATFORM_TIME = Instant.parse("2026-03-04T11:25:00Z");
+
+    private static final CertificateChain ACTIVE_CHAIN = chainValidAroundPlatformTime();
 
     private static final SignatureAlgorithm SIGNATURE_ALGORITHM = SignatureAlgorithm.SHA256_WITH_RSA_PSS;
 
@@ -1122,7 +1125,8 @@ class ManagedContentSigningEngineTest {
         @BeforeEach
         void useTheRealValidator() throws Exception {
             when(signingCertificateValidatorFactory.getValidator(any()))
-                    .thenReturn(new StaticKeyManagedSigningCertificateValidator());
+                    .thenReturn(
+                            new StaticKeyManagedSigningCertificateValidator(TestClockSource.ofWallTime(PLATFORM_TIME)));
         }
 
         @Test
@@ -1210,6 +1214,62 @@ class ManagedContentSigningEngineTest {
             assertThatThrownBy(sign)
                     .isInstanceOfSatisfying(SigningEngineException.class,
                             thrown -> assertMisconfigurationRefusal(thrown, profile.name()));
+        }
+
+        @Test
+        void refusesToSign_whenTheCertificateHasExpired() throws Exception {
+            // given — stored validationStatus is still VALID, while leaf X.509 notAfter has passed
+            var notBefore = PLATFORM_TIME.minusSeconds(7_200);
+            var notAfter = PLATFORM_TIME.minusSeconds(1);
+            CertificateChain expiredChain = CertificateChain
+                    .of(CertificateTestUtil.createCertificateValidBetween(notBefore, notAfter));
+            ResolvedManagedContentSigningProfile profile = profileWithChain(
+                    SigningCertificateBuilder.aContentSigningCertificate().build(), expiredChain);
+
+            // when
+            ThrowingCallable sign = () -> engine
+                    .sign(request(), aSigningProfile().build(), profile, SigningProtocol.CSC_API);
+
+            // then
+            assertThatThrownBy(sign).isInstanceOfSatisfying(SigningEngineException.class, thrown -> {
+                assertThat(thrown.failure()).isEqualTo(SigningEngineFailure.MISCONFIGURED);
+                assertThat(thrown.operatorMessage())
+                        .contains(profile.name())
+                        .contains("has expired")
+                        .contains(notBefore.toString())
+                        .contains(notAfter.toString());
+                assertThat(thrown.clientMessage()).isEqualTo("Internal error during signing");
+                assertThat(thrown.clientMessage()).doesNotContain(profile.name()).doesNotContain(notAfter.toString());
+            });
+            verifyNoInteractions(formattingClient, acquisitions);
+        }
+
+        @Test
+        void refusesToSign_whenTheCertificateIsNotYetValid() throws Exception {
+            // given — leaf X.509 notBefore lies ahead of the platform clock
+            var notBefore = PLATFORM_TIME.plusSeconds(60);
+            var notAfter = PLATFORM_TIME.plusSeconds(7_200);
+            CertificateChain futureChain = CertificateChain
+                    .of(CertificateTestUtil.createCertificateValidBetween(notBefore, notAfter));
+            ResolvedManagedContentSigningProfile profile = profileWithChain(
+                    SigningCertificateBuilder.aContentSigningCertificate().build(), futureChain);
+
+            // when
+            ThrowingCallable sign = () -> engine
+                    .sign(request(), aSigningProfile().build(), profile, SigningProtocol.CSC_API);
+
+            // then
+            assertThatThrownBy(sign).isInstanceOfSatisfying(SigningEngineException.class, thrown -> {
+                assertThat(thrown.failure()).isEqualTo(SigningEngineFailure.MISCONFIGURED);
+                assertThat(thrown.operatorMessage())
+                        .contains(profile.name())
+                        .contains("is not yet valid")
+                        .contains(notBefore.toString())
+                        .contains(notAfter.toString());
+                assertThat(thrown.clientMessage()).isEqualTo("Internal error during signing");
+                assertThat(thrown.clientMessage()).doesNotContain(profile.name()).doesNotContain(notBefore.toString());
+            });
+            verifyNoInteractions(formattingClient, acquisitions);
         }
 
         @Test
@@ -1893,12 +1953,37 @@ class ManagedContentSigningEngineTest {
 
     private static ResolvedManagedContentSigningProfile profileWithKeyItems(SigningCertificate certificate,
             List<CryptographicKeyItemOperationModel> keyItems, CertificatePurposeRequirements certificatePurpose) {
+        return profileWith(certificate, keyItems, certificatePurpose, ACTIVE_CHAIN);
+    }
+
+    private static ResolvedManagedContentSigningProfile profileWithChain(SigningCertificate certificate,
+            CertificateChain chain) {
+        return profileWith(certificate, signingKeyItems(), CertificatePurposeRequirements.NONE, chain);
+    }
+
+    private static ResolvedManagedContentSigningProfile profileWith(SigningCertificate certificate,
+            List<CryptographicKeyItemOperationModel> keyItems, CertificatePurposeRequirements certificatePurpose,
+            CertificateChain chain) {
         return aResolvedContentSigningProfile()
                 .withLevel(SignatureLevel.TIMESTAMPED)
                 .withTimestampSourceProfileName("internal-tsa")
                 .withCertificatePurpose(certificatePurpose)
-                .withResolvedScheme(new ResolvedStaticKeyManagedSigning(certificate, keyItems, null, List.of()))
+                .withResolvedScheme(new ResolvedStaticKeyManagedSigning(certificate, keyItems, chain, List.of()))
                 .build();
+    }
+
+    /**
+     * One signing leaf valid for an hour either side of the platform clock, shared so each test skips key generation.
+     */
+    private static CertificateChain chainValidAroundPlatformTime() {
+        try {
+            return CertificateChain
+                    .of(CertificateTestUtil
+                            .createCertificateValidBetween(PLATFORM_TIME.minusSeconds(3_600),
+                                    PLATFORM_TIME.plusSeconds(3_600)));
+        } catch (Exception e) {
+            throw new IllegalStateException("failed to build the signing certificate chain for tests", e);
+        }
     }
 
     private static ContentSigningRequest request() {

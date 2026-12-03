@@ -5,6 +5,8 @@ import com.otilm.core.dao.entity.Certificate;
 import com.otilm.core.util.CertificateTestUtil;
 import java.security.KeyPair;
 import java.security.cert.X509Certificate;
+import java.time.Instant;
+import java.util.Date;
 import lombok.Getter;
 import org.springframework.stereotype.Component;
 
@@ -68,6 +70,16 @@ public class TestCertificateAuthority {
             return leafEntity;
         }
 
+        public Certificate issueSigningCertificate(KeyPair leafKeyPair, String subjectDn, Instant notBefore,
+                Instant notAfter) throws Exception {
+            X509Certificate leafX509 = CertificateGeneratorHelper
+                    .generateEndEntityCertificate(keyPair, x509, leafKeyPair, subjectDn, null, Date.from(notBefore),
+                            Date.from(notAfter));
+            Certificate leafEntity = certificateUploader.upload(leafX509);
+            certificateUploader.validate(leafEntity);
+            return leafEntity;
+        }
+
         /**
          * Issues an RFC 3161 timestamping leaf for {@code leafKeyPair}, uploads it and runs validation. The leaf is
          * built from the caller's key pair so the upload associates it (by public-key fingerprint) with the key the
@@ -76,6 +88,16 @@ public class TestCertificateAuthority {
         public Certificate issueTimestampingCertificate(KeyPair leafKeyPair, String subjectDn) throws Exception {
             X509Certificate leafX509 = CertificateGeneratorHelper
                     .generateTimestampingCertificate(keyPair, x509, leafKeyPair, subjectDn);
+            Certificate leafEntity = certificateUploader.upload(leafX509);
+            certificateUploader.validate(leafEntity);
+            return leafEntity;
+        }
+
+        public Certificate issueTimestampingCertificate(KeyPair leafKeyPair, String subjectDn, Instant notBefore,
+                Instant notAfter) throws Exception {
+            X509Certificate leafX509 = CertificateGeneratorHelper
+                    .generateTimestampingCertificate(keyPair, x509, leafKeyPair, subjectDn, Date.from(notBefore),
+                            Date.from(notAfter));
             Certificate leafEntity = certificateUploader.upload(leafX509);
             certificateUploader.validate(leafEntity);
             return leafEntity;

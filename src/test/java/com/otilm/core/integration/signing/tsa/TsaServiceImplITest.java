@@ -1,5 +1,8 @@
 package com.otilm.core.integration.signing.tsa;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.otilm.api.exception.NotFoundException;
 import com.otilm.api.interfaces.core.tsp.error.TspException;
 import com.otilm.api.interfaces.core.tsp.error.TspFailureInfo;
@@ -13,6 +16,7 @@ import com.otilm.api.model.common.attribute.common.DataAttribute;
 import com.otilm.api.model.common.attribute.common.content.AttributeContentType;
 import com.otilm.api.model.common.enums.cryptography.DigestAlgorithm;
 import com.otilm.api.model.common.enums.cryptography.KeyAlgorithm;
+import com.otilm.api.model.core.certificate.CertificateValidationStatus;
 import com.otilm.api.model.core.connector.v2.ConnectorDetailDto;
 import com.otilm.api.model.core.cryptography.token.TokenInstanceDetailDto;
 import com.otilm.api.model.core.cryptography.tokenprofile.TokenProfileDetailDto;
@@ -20,6 +24,7 @@ import com.otilm.api.model.core.signing.signingrecord.SigningRecordDto;
 import com.otilm.api.model.core.signing.signingrecord.SigningRecordListDto;
 import com.otilm.core.attribute.engine.AttributeEngine;
 import com.otilm.core.dao.entity.Certificate;
+import com.otilm.core.dao.repository.CertificateRepository;
 import com.otilm.core.dao.repository.signing.TspProfileRepository;
 import com.otilm.core.helpers.CertificateGeneratorHelper;
 import com.otilm.core.helpers.TestCertificateAuthority;
@@ -46,6 +51,8 @@ import com.otilm.core.util.mocks.CryptographyProviderConnectorMock;
 import com.otilm.core.util.mocks.TimestampingFormattingConnectorMock;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
@@ -54,8 +61,11 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import static com.otilm.core.signing.tsa.messages.TspRequestBuilder.aTspRequest;
 import static com.otilm.core.util.builders.ConnectorRequestDtoBuilder.aV1ConnectorRequest;
@@ -122,9 +132,17 @@ class TsaServiceImplITest extends BaseSpringBootTest {
     @Autowired
     private TestCertificateAuthority testCertificateAuthority;
 
+    @Autowired
+    private CertificateRepository certificateRepository;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
+
     private CryptographyProviderConnectorMock cryptographyProviderMock;
     private TimestampingFormattingConnectorMock timestampingFormattingMock;
     private ConnectorDetailDto timestampingFormattingConnector;
+    private TokenInstanceDetailDto tokenInstance;
+    private TokenProfileDetailDto tokenProfile;
     private Certificate signingCertificate;
 
     @BeforeEach
@@ -144,14 +162,14 @@ class TsaServiceImplITest extends BaseSpringBootTest {
                         .build());
 
         cryptographyProviderMock.stubTokenInstanceCreation(UUID.randomUUID());
-        TokenInstanceDetailDto tokenInstance = tokenInstanceService
+        tokenInstance = tokenInstanceService
                 .createTokenInstance(aTokenInstanceRequest()
                         .withName("soft-token")
                         .withConnector(cryptographyProviderConnector.getUuid())
                         .build());
 
         cryptographyProviderMock.stubTokenProfileCreation();
-        TokenProfileDetailDto tokenProfile = tokenProfileService
+        tokenProfile = tokenProfileService
                 .createTokenProfile(SecuredParentUUID.fromString(tokenInstance.getUuid()),
                         aTokenProfileRequest().withName("soft-token-profile").build());
 
@@ -230,6 +248,66 @@ class TsaServiceImplITest extends BaseSpringBootTest {
         signingProfileService.activateTsp(signingProfileUuid, tspProfileUuid, "http://localhost");
 
         return signingProfile;
+    }
+
+    private SigningProfileDto createTimestampingSigningProfileWithValidityWindow(String name, Instant notBefore,
+            Instant notAfter) throws Exception {
+        KeyPair expiredLeafKeyPair = CertificateGeneratorHelper.generateKeyPair(KeyAlgorithm.RSA, null);
+        cryptographyProviderMock
+                .stubKeyPairCreation(Base64.getEncoder().encodeToString(expiredLeafKeyPair.getPublic().getEncoded()));
+        cryptographicKeyService
+                .createKey(UUID.fromString(tokenInstance.getUuid()),
+                        SecuredParentUUID.fromString(tokenProfile.getUuid()), KeyRequestType.KEY_PAIR,
+                        aKeyPairRequest().withName(name + "-key").build());
+        Certificate expiredCertificate = testCertificateAuthority
+                .createTrustedCa("CN=" + name + "-Root")
+                .issueTimestampingCertificate(expiredLeafKeyPair, "CN=" + name, notBefore, notAfter);
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            Certificate stored = certificateRepository
+                    .findByUuid(SecuredUUID.fromUUID(expiredCertificate.getUuid()))
+                    .orElseThrow();
+            stored.setValidationStatus(CertificateValidationStatus.VALID);
+            certificateRepository.save(stored);
+        });
+        SigningProfileRequestDto request = aSigningProfileRequest()
+                .withName(name)
+                .withStaticKeyManagedSigning(expiredCertificate.getUuid())
+                .withTimestamping(aTimestampingWorkflow()
+                        .withSignatureFormattingConnector(UUID.fromString(timestampingFormattingConnector.getUuid()))
+                        .withDefaultPolicyId(DEFAULT_POLICY_ID)
+                        .withValidateTokenSignature(false)
+                        .withQualifiedTimestamp(false)
+                        .build())
+                .withRecordPolicy(aSigningRecordPolicyRequest()
+                        .withRecordingEnabled(true)
+                        .withRecordRequestMetadata(true)
+                        .withRecordSignedDocument(true)
+                        .withPersistenceMode(SigningRecordPersistenceMode.IMMEDIATE)
+                        .build())
+                .build();
+        SigningProfileDto signingProfile = signingProfileService.createSigningProfile(request);
+        SecuredUUID signingProfileUuid = SecuredUUID.fromString(signingProfile.getUuid());
+        signingProfileService.enableSigningProfile(signingProfileUuid);
+        SecuredUUID tspProfileUuid = SecuredUUID
+                .fromString(tspProfileService
+                        .createTspProfile(aTspProfileRequest().withName(name + "-tsp").build(), "http://localhost")
+                        .getUuid());
+        tspProfileService.enableTspProfile(tspProfileUuid);
+        signingProfileService.activateTsp(signingProfileUuid, tspProfileUuid, "http://localhost");
+        return signingProfile;
+    }
+
+    private static ListAppender<ILoggingEvent> captureLogsOf(Class<?> source) {
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        ((Logger) LoggerFactory.getLogger(source)).addAppender(appender);
+        return appender;
+    }
+
+    /** The logger is a process-wide singleton, so a capturing appender left on it would follow the next test. */
+    private static void releaseLogsOf(Class<?> source, ListAppender<ILoggingEvent> appender) {
+        ((Logger) LoggerFactory.getLogger(source)).detachAppender(appender);
+        appender.stop();
     }
 
     private SigningProfileRequestDto timestampingSigningProfileRequest(String name,
@@ -326,6 +404,43 @@ class TsaServiceImplITest extends BaseSpringBootTest {
             // then
             assertThat(response).isInstanceOf(TspResponse.Granted.class);
             assertThat(((TspResponse.Granted) response).timestampBytes()).isNotEmpty();
+        }
+
+        @Test
+        void rejectsTimestampRequest_whenSigningCertificateIsPastNotAfterAndStoredStatusIsStillValid()
+                throws Exception {
+            // given — a TSA signing certificate past notAfter whose stored validationStatus is still VALID
+            var notBefore = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(7_200);
+            var notAfter = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(60);
+            SigningProfileDto profile = createTimestampingSigningProfileWithValidityWindow("expired-tsa-sp", notBefore,
+                    notAfter);
+            ListAppender<ILoggingEvent> engineLog = captureLogsOf(ManagedTimestampEngine.class);
+
+            // when
+            TspResponse response;
+            try {
+                response = tsaService.processTspRequestForSigningProfile(profile.getName(), aTspRequest().build());
+            } finally {
+                releaseLogsOf(ManagedTimestampEngine.class, engineLog);
+            }
+
+            // then — refused by the validity window, not by the stored-status eligibility check that shares the
+            // client message, and before the key was used
+            assertThat(response).isInstanceOfSatisfying(TspResponse.Rejected.class, rejected -> {
+                assertThat(rejected.failureInfo()).isEqualTo(TspFailureInfo.SYSTEM_FAILURE);
+                assertThat(rejected.statusString()).isEqualTo("Signing certificate failed validation.");
+            });
+            assertThat(engineLog.list)
+                    .anySatisfy(event -> assertThat(event.getFormattedMessage())
+                            .contains(profile.getName())
+                            .contains("has expired")
+                            .contains(notBefore.toString())
+                            .contains(notAfter.toString()));
+            cryptographyProviderMock.verifyNoDataWasSigned();
+            List<SigningRecordListDto> records = signingRecordService
+                    .listSigningRecords(aSearchRequest().build(), SecurityFilter.create())
+                    .getItems();
+            assertThat(records).isEmpty();
         }
 
         @Test
