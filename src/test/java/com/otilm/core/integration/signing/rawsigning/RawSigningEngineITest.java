@@ -20,6 +20,7 @@ import com.otilm.api.model.common.enums.cryptography.KeyType;
 import com.otilm.api.model.common.enums.cryptography.SignatureAlgorithm;
 import com.otilm.api.model.common.enums.cryptography.SignatureInputMode;
 import com.otilm.api.model.core.auth.Resource;
+import com.otilm.api.model.core.certificate.CertificateValidationStatus;
 import com.otilm.api.model.core.logging.enums.AuditLogOutput;
 import com.otilm.api.model.core.logging.enums.Module;
 import com.otilm.api.model.core.logging.enums.Operation;
@@ -88,6 +89,8 @@ import java.security.spec.AlgorithmParameterSpec;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PSSParameterSpec;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -310,6 +313,60 @@ class RawSigningEngineITest extends BaseSpringBootTest {
         assertThatThrownBy(sign).isInstanceOfSatisfying(SigningEngineException.class, refusal -> {
             assertThat(refusal.failure()).isEqualTo(SigningEngineFailure.MISCONFIGURED);
             assertThat(refusal.operatorMessage()).contains("not acceptable").contains(saved.name());
+        });
+        v2Token.connectorMock().verifyNoOperationRequest("sign");
+        assertThat(loadRecords(profile)).isEmpty();
+    }
+
+    @Test
+    void refusesToSign_whenSigningCertificateIsPastNotAfterAndStoredStatusIsStillValid() throws Exception {
+        // given — RA validation has not run since notAfter passed, so stored validationStatus is still VALID
+        var notBefore = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(7_200);
+        var notAfter = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(60);
+        SigningProfileDto profile = createRawProfileWithValidityWindow("raw-expired-cert", RSA_PKCS1_SHA256, notBefore,
+                notAfter);
+        RawSigningRequest request = buildDigestRequest(DigestAlgorithm.SHA_256);
+
+        // when
+        ThrowingCallable sign = () -> engine
+                .sign(request, loadModel(profile), resolveProfile(profile), SigningProtocol.ILM_NATIVE);
+
+        // then
+        assertThatThrownBy(sign).isInstanceOfSatisfying(SigningEngineException.class, refusal -> {
+            assertThat(refusal.failure()).isEqualTo(SigningEngineFailure.MISCONFIGURED);
+            assertThat(refusal.operatorMessage())
+                    .contains(profile.getName())
+                    .contains("has expired")
+                    .contains(notBefore.toString())
+                    .contains(notAfter.toString());
+            assertThat(refusal.clientMessage()).isEqualTo("Internal error during signing");
+        });
+        v2Token.connectorMock().verifyNoOperationRequest("sign");
+        assertThat(loadRecords(profile)).isEmpty();
+    }
+
+    @Test
+    void refusesToSign_whenSigningCertificateIsBeforeNotBeforeAndStoredStatusIsStillValid() throws Exception {
+        // given — stored validationStatus is VALID while leaf notBefore lies in the future
+        var notBefore = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(3_600);
+        var notAfter = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(7_200);
+        SigningProfileDto profile = createRawProfileWithValidityWindow("raw-future-cert", RSA_PKCS1_SHA256, notBefore,
+                notAfter);
+        RawSigningRequest request = buildDigestRequest(DigestAlgorithm.SHA_256);
+
+        // when
+        ThrowingCallable sign = () -> engine
+                .sign(request, loadModel(profile), resolveProfile(profile), SigningProtocol.ILM_NATIVE);
+
+        // then
+        assertThatThrownBy(sign).isInstanceOfSatisfying(SigningEngineException.class, refusal -> {
+            assertThat(refusal.failure()).isEqualTo(SigningEngineFailure.MISCONFIGURED);
+            assertThat(refusal.operatorMessage())
+                    .contains(profile.getName())
+                    .contains("is not yet valid")
+                    .contains(notBefore.toString())
+                    .contains(notAfter.toString());
+            assertThat(refusal.clientMessage()).isEqualTo("Internal error during signing");
         });
         v2Token.connectorMock().verifyNoOperationRequest("sign");
         assertThat(loadRecords(profile)).isEmpty();
@@ -881,6 +938,34 @@ class RawSigningEngineITest extends BaseSpringBootTest {
         KeyPair keyPair = CertificateGeneratorHelper.generateKeyPair(signingKey.keyAlgorithm(), signingKey.keySpec());
         seedSigningKey(name, keyPair, signingKey.keyAlgorithm());
         Certificate certificate = trustedCa.issueSigningCertificate(keyPair, "CN=" + name);
+        v2Token
+                .connectorMock()
+                .stubSignatureAlgorithmAttribute(signingKey.signatureAlgorithm())
+                .stubRealSigningInReverseOrder(keyPair.getPrivate(), signingKey.signatureAlgorithm());
+        SigningProfileDto profile = signingProfileService
+                .createSigningProfile(aSigningProfileRequest()
+                        .withName(name)
+                        .withStaticKeyManagedSigning(certificate.getUuid(),
+                                SignatureAlgorithmMapping.toAttributes(signingKey.signatureAlgorithm()))
+                        .withRawSigning()
+                        .withRecordPolicy(buildRecordingMetadataDigestsAndSignaturesPolicy())
+                        .build());
+        signingProfileService.enableSigningProfile(SecuredUUID.fromString(profile.getUuid()));
+        return profile;
+    }
+
+    private SigningProfileDto createRawProfileWithValidityWindow(String name, SigningKey signingKey, Instant notBefore,
+            Instant notAfter) throws Exception {
+        KeyPair keyPair = CertificateGeneratorHelper.generateKeyPair(signingKey.keyAlgorithm(), signingKey.keySpec());
+        seedSigningKey(name, keyPair, signingKey.keyAlgorithm());
+        Certificate certificate = trustedCa.issueSigningCertificate(keyPair, "CN=" + name, notBefore, notAfter);
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            Certificate stored = certificateRepository
+                    .findByUuid(SecuredUUID.fromUUID(certificate.getUuid()))
+                    .orElseThrow();
+            stored.setValidationStatus(CertificateValidationStatus.VALID);
+            certificateRepository.save(stored);
+        });
         v2Token
                 .connectorMock()
                 .stubSignatureAlgorithmAttribute(signingKey.signatureAlgorithm())

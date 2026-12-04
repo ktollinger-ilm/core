@@ -155,12 +155,17 @@ public class CertificateGeneratorHelper {
 
     public static X509Certificate generateEndEntityCertificate(KeyPair caKeyPair, X509Certificate caCert,
             KeyPair eeKeyPair, String subjectDn, String ocspUrl) throws Exception {
+        Date start = new Date();
+        Date end = new Date(System.currentTimeMillis() + 365 * 86400000L); // 1 year
+        return generateEndEntityCertificate(caKeyPair, caCert, eeKeyPair, subjectDn, ocspUrl, start, end);
+    }
+
+    public static X509Certificate generateEndEntityCertificate(KeyPair caKeyPair, X509Certificate caCert,
+            KeyPair eeKeyPair, String subjectDn, String ocspUrl, Date start, Date end) throws Exception {
 
         X500Name issuer = new X500Name(caCert.getSubjectX500Principal().getName());
         X500Name subject = new X500Name(subjectDn);
         BigInteger serial = BigInteger.valueOf(System.currentTimeMillis());
-        Date start = new Date();
-        Date end = new Date(System.currentTimeMillis() + 365 * 86400000L); // 1 year
 
         X509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(issuer, serial, start, end, subject,
                 eeKeyPair.getPublic());
@@ -230,12 +235,17 @@ public class CertificateGeneratorHelper {
      */
     public static X509Certificate generateTimestampingCertificate(KeyPair caKeyPair, X509Certificate caCert,
             KeyPair eeKeyPair, String subjectDn) throws Exception {
+        Date start = new Date();
+        Date end = new Date(System.currentTimeMillis() + 365 * 86400000L);
+        return generateTimestampingCertificate(caKeyPair, caCert, eeKeyPair, subjectDn, start, end);
+    }
+
+    public static X509Certificate generateTimestampingCertificate(KeyPair caKeyPair, X509Certificate caCert,
+            KeyPair eeKeyPair, String subjectDn, Date start, Date end) throws Exception {
 
         X500Name issuer = new X500Name(caCert.getSubjectX500Principal().getName());
         X500Name subject = new X500Name(subjectDn);
         BigInteger serial = BigInteger.valueOf(System.currentTimeMillis());
-        Date start = new Date();
-        Date end = new Date(System.currentTimeMillis() + 365 * 86400000L);
 
         X509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(issuer, serial, start, end, subject,
                 eeKeyPair.getPublic());
